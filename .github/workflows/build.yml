@@ -10,7 +10,7 @@ permissions:
 jobs:
   apk:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
     steps:
       - name: Récupérer le dépôt
         uses: actions/checkout@v4
@@ -56,11 +56,46 @@ jobs:
         run: |
           yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null 2>&1 || true
 
+      - name: Utiliser un miroir de Maven Central (évite l'erreur 429)
+        run: |
+          mkdir -p "$HOME/.gradle/init.d"
+          cat > "$HOME/.gradle/init.d/miroir.gradle" <<'EOF'
+          beforeSettings { settings ->
+            settings.pluginManagement.repositories {
+              maven { url 'https://maven-central.storage-download.googleapis.com/maven2/' }
+            }
+            settings.dependencyResolutionManagement.repositories {
+              maven { url 'https://maven-central.storage-download.googleapis.com/maven2/' }
+            }
+          }
+          EOF
+          cat "$HOME/.gradle/init.d/miroir.gradle"
+
       - name: Compiler l'APK
         run: |
           cd "$SRC"
-          LOG1="$RUNNER_TEMP/build1.log"
-          LOG2="$RUNNER_TEMP/build2.log"
+
+          # Lance Gradle jusqu'à 3 fois si le problème vient du réseau (erreur 429, délai dépassé...).
+          run_gradle() {
+            NAME="$1"; shift
+            TRY=1
+            while [ "$TRY" -le 3 ]; do
+              LAST_LOG="$RUNNER_TEMP/build-$NAME-essai$TRY.log"
+              gradle assembleDebug --no-daemon --console=plain "$@" > "$LAST_LOG" 2>&1
+              C=$?
+              if [ "$C" -eq 0 ]; then
+                return 0
+              fi
+              if [ "$TRY" -lt 3 ] && grep -q -E "Too Many Requests|Could not GET|Could not HEAD|timed out|Connection reset|status code 5" "$LAST_LOG"; then
+                echo "::warning::Probleme reseau (essai $TRY sur 3). Nouvelle tentative dans 90 secondes."
+                sleep 90
+              else
+                return "$C"
+              fi
+              TRY=$((TRY + 1))
+            done
+            return "$C"
+          }
 
           resume() {
             echo "### $2"
@@ -70,14 +105,17 @@ jobs:
             echo '```'
           }
 
-          gradle assembleDebug --no-daemon --console=plain > "$LOG1" 2>&1
-          CODE=$?
+          LOG_B=""
           MP3=oui
+          run_gradle avec
+          CODE=$?
+          LOG_A="$LAST_LOG"
 
           if [ "$CODE" -ne 0 ]; then
             echo "::warning::La premiere compilation a echoue. Nouvel essai sans l'encodeur MP3."
-            gradle assembleDebug --no-daemon --console=plain -Pmp3=false > "$LOG2" 2>&1
+            run_gradle sans -Pmp3=false
             CODE=$?
+            LOG_B="$LAST_LOG"
             MP3=non
           fi
           echo "MP3_STATUS=$MP3" >> "$GITHUB_ENV"
@@ -86,14 +124,14 @@ jobs:
             {
               echo "## Erreurs de compilation"
               echo
-              resume "$LOG1" "Essai 1 (avec MP3)"
-              if [ -f "$LOG2" ]; then
-                resume "$LOG2" "Essai 2 (sans MP3)"
+              resume "$LOG_A" "Essai 1 (avec MP3)"
+              if [ -n "$LOG_B" ]; then
+                resume "$LOG_B" "Essai 2 (sans MP3)"
+                echo "### Fin du journal (essai 2)"
+                echo '```'
+                tail -n 40 "$LOG_B"
+                echo '```'
               fi
-              echo "### Fin du journal (essai 2)"
-              echo '```'
-              tail -n 40 "$LOG2"
-              echo '```'
             } >> "$GITHUB_STEP_SUMMARY"
             echo "::error::La compilation a echoue. Les erreurs sont dans le Resume de cette execution et dans les Artifacts."
             exit 1
