@@ -73,6 +73,7 @@ jobs:
 
       - name: Compiler l'APK
         run: |
+          set +e
           cd "$SRC"
 
           # Lance Gradle jusqu'à 3 fois si le problème vient du réseau (erreur 429, délai dépassé...).
