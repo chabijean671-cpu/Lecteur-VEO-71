@@ -58,16 +58,56 @@ jobs:
 
       - name: Compiler l'APK
         run: |
-          set -e
           cd "$SRC"
-          if gradle assembleDebug --no-daemon --stacktrace; then
-            echo "MP3_STATUS=oui" >> "$GITHUB_ENV"
-          else
+          LOG1="$RUNNER_TEMP/build1.log"
+          LOG2="$RUNNER_TEMP/build2.log"
+
+          resume() {
+            echo "### $2"
+            echo '```'
+            grep -E '^e: ' "$1" | sed -E 's#file://[^ ]*/com/veo7/lecteur/##' | head -60
+            sed -n '/What went wrong/,/Try:/p' "$1" | head -25
+            echo '```'
+          }
+
+          gradle assembleDebug --no-daemon --console=plain > "$LOG1" 2>&1
+          CODE=$?
+          MP3=oui
+
+          if [ "$CODE" -ne 0 ]; then
             echo "::warning::La premiere compilation a echoue. Nouvel essai sans l'encodeur MP3."
-            gradle assembleDebug --no-daemon --stacktrace -Pmp3=false
-            echo "MP3_STATUS=non" >> "$GITHUB_ENV"
+            gradle assembleDebug --no-daemon --console=plain -Pmp3=false > "$LOG2" 2>&1
+            CODE=$?
+            MP3=non
           fi
+          echo "MP3_STATUS=$MP3" >> "$GITHUB_ENV"
+
+          if [ "$CODE" -ne 0 ]; then
+            {
+              echo "## Erreurs de compilation"
+              echo
+              resume "$LOG1" "Essai 1 (avec MP3)"
+              if [ -f "$LOG2" ]; then
+                resume "$LOG2" "Essai 2 (sans MP3)"
+              fi
+              echo "### Fin du journal (essai 2)"
+              echo '```'
+              tail -n 40 "$LOG2"
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+            echo "::error::La compilation a echoue. Les erreurs sont dans le Resume de cette execution et dans les Artifacts."
+            exit 1
+          fi
+
           cp "$SRC/app/build/outputs/apk/debug/app-debug.apk" "$GITHUB_WORKSPACE/Lecteur-VEO-7.apk"
+
+      - name: Garder les journaux de compilation
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: journaux-compilation
+          path: ${{ runner.temp }}/build*.log
+          if-no-files-found: ignore
 
       - name: Garder l'APK dans les résultats du workflow
         uses: actions/upload-artifact@v4
